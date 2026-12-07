@@ -1,0 +1,113 @@
+name = "freeagent-mcp"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+
+# Disable the default `freeagent-mcp.davetza.workers.dev` URL. Worker is only
+# reachable via the custom domain — closes the back-door route by which a
+# .workers.dev URL could be discovered and bypass any DNS/zone-level controls.
+workers_dev = false
+
+# Custom domain on the example.com zone. Wrangler creates the DNS record
+# automatically when the worker is deployed with this binding. The inner
+# FreeAgent OAuth callback URL is `https://freeagent-mcp.example.com/oauth/freeagent/callback`.
+# The OAuth-protected MCP endpoint is `https://freeagent-mcp.example.com/mcp`.
+routes = [
+  { pattern = "freeagent-mcp.example.com", custom_domain = true },
+]
+
+[vars]
+# Public host used to build the inner-FreeAgent OAuth callback URL.
+WORKER_PUBLIC_HOST = "freeagent-mcp.example.com"
+
+# Audit email (ADR-070 §5) — non-secret addresses. The Resend API key is a
+# SECRET: `op read "op://<vault>/<resend-item>/credential" | wrangler secret put RESEND_API_KEY`
+# (referenced by item ID — the item title contains "/", which collides with op:// paths).
+# If RESEND_API_KEY is unset the audit email is skipped and bookings still work.
+MAIL_FROM = "budget@example.com"
+MAIL_TO = "you@example.com"
+
+# Gmail label that AUTHORIZES a message's attachment to be served by the
+# ADR-073 Gmail API client (fail-closed; see worker/src/gmail/gmailApiClient.ts).
+# NOTE: the static tool description (src/core/toolRegistry.ts) and schema text
+# (src/core/schemas.ts) tell the model to apply the label 'Receipts' — if you
+# ever rename this var's value, update those two strings to match (the core
+# layer is runtime-agnostic and cannot read this env value at description time).
+GMAIL_RECEIPTS_LABEL = "Receipts"
+
+# KV namespaces — TWO bindings, separated by concern.
+#
+# OAUTH_KV: Required by @cloudflare/workers-oauth-provider. Holds issued
+# access tokens, refresh tokens, registered clients, PKCE state. The library
+# REQUIRES this exact binding name. Never reuse for app data.
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# FREEAGENT_KV: Holds the single upstream FreeAgent token tuple (access +
+# refresh + expiry). Read on every MCP request; refreshed by the in-isolate
+# mutex in core/client.ts.
+[[kv_namespaces]]
+binding = "FREEAGENT_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# RECEIPT_KV: DEDICATED namespace for TRANSIENT staged receipt bytes from the
+# presigned-upload path (security review M-2 — must NOT share the credential
+# namespace). Keys `receipt:<32-hex-token>`, values raw bytes, ~15 min TTL.
+# Create once with:  wrangler kv namespace create RECEIPT_KV
+# then paste the printed id below. Until it exists, the receipt-upload tools are
+# simply not registered (RECEIPT_KV unset → presignedUploadSource returns undefined).
+[[kv_namespaces]]
+binding = "RECEIPT_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# Secrets are set via `wrangler secret put` and never live in this file:
+#   wrangler secret put FREEAGENT_CLIENT_ID         — FreeAgent OAuth app identifier
+#   wrangler secret put FREEAGENT_CLIENT_SECRET     — FreeAgent OAuth app secret
+#   wrangler secret put ADMIN_SECRET                — Pre-shared secret gating /authorize completion
+#   wrangler secret put STATE_SIGNING_SECRET        — HMAC key for inner FreeAgent CSRF state
+#   wrangler secret put UPLOAD_SIGNING_SECRET       — DEDICATED HMAC key for receipt-upload capability URLs
+#                                                     (MUST differ from STATE_SIGNING_SECRET — security review H-1;
+#                                                      generate: `openssl rand -hex 32`)
+#   wrangler secret put RESEND_API_KEY              — Resend key for the audit email (optional)
+#   wrangler secret put GOOGLE_CLIENT_ID            — ADR-073 Gmail API OAuth client id (all three GOOGLE_* required together; optional)
+#   wrangler secret put GOOGLE_CLIENT_SECRET        — ADR-073 Gmail API OAuth client secret (optional)
+#   wrangler secret put GOOGLE_REFRESH_TOKEN        — ADR-073 gmail.readonly refresh token for the mailbox owner (optional)
+#
+# DEPRECATED — delete after OAuth cutover deploys cleanly:
+#   wrangler secret delete MCP_BEARER_TOKEN
+# RETIRED (ADR-073, 2026-08 — Apps Script bridge replaced by the Gmail API client;
+# also ARCHIVE the Apps Script deployment so its /exec URL goes dead):
+#   wrangler secret delete APPS_SCRIPT_URL
+#   wrangler secret delete APPS_SCRIPT_SECRET
+
+# Daily cron (04:00 UTC) drives the scheduled() handler in src/index.ts:
+#  - warmTokens: keeps the upstream FreeAgent refresh-token chain alive so it
+#    never lapses from inactivity (refreshes only when <48h to expiry).
+#  - OAuth library purge: reaps expired tokens/grants/stale DCR clients.
+# Daily is deliberate (architect ADR-041): the FreeAgent inactivity floor is
+# 30-90d, so daily clears it with a huge margin; 6h would just multiply KV
+# writes + rotation-race windows for no benefit.
+[triggers]
+crons = ["0 4 * * *"]
+
+[observability]
+enabled = true
+
+# Workers Rate Limiting (free-tier). 10 requests per 60s, keyed by client IP.
+# Gates /oauth/register to defend OAUTH_KV against DCR flood from a single
+# source. The namespace_id is unique within this Worker — value is arbitrary.
+[[unsafe.bindings]]
+name = "DCR_RATELIMIT"
+type = "ratelimit"
+namespace_id = "9001"
+simple = { limit = 10, period = 60 }
+
+# Rate-limit the unauthenticated-by-signature PUT /receipt-upload endpoint
+# (security review L-1), keyed by client IP. 20 uploads / 60s is generous for a
+# single operator but caps abuse of a leaked capability URL. namespace_id is
+# unique within this Worker.
+[[unsafe.bindings]]
+name = "RECEIPT_UPLOAD_RATELIMIT"
+type = "ratelimit"
+namespace_id = "9002"
+simple = { limit = 20, period = 60 }
